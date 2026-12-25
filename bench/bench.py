@@ -23,7 +23,12 @@ import torch
 BENCH_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH_DIR.parent))
 from qwen3_tts_lowvram import (  # noqa: E402
-    offload_text_embedding, repack_weights, set_vram_cap, trim_decode_context,
+    from_pretrained as lowvram_from_pretrained,
+    offload_text_embedding,
+    optimize,
+    repack_weights,
+    set_vram_cap,
+    trim_decode_context,
 )
 
 LINES = {
@@ -101,7 +106,9 @@ def main():
     ap.add_argument("--name", required=True, help="output folder / row name")
     ap.add_argument("--model", default="Qwen/Qwen3-TTS-12Hz-0.6B-Base")
     ap.add_argument("--language", default="English")
-    ap.add_argument("--optimize", action="store_true", help="embedding offload + repack")
+    ap.add_argument("--optimize", action="store_true", help="full v0.2 zero-loss optimization suite")
+    ap.add_argument("--v1", action="store_true", help="legacy v0.1 (text embedding offload + repack only)")
+    ap.add_argument("--cpu-load", action="store_true", help="load via CPU first (qwen3_tts_lowvram.from_pretrained)")
     ap.add_argument("--decode-context", type=int, default=0)
     ap.add_argument("--vram-cap", type=float, default=0.0)
     ap.add_argument("--quant", choices=["bf16", "int8", "int4", "int4g64", "int4g32"], default="bf16",
@@ -115,16 +122,40 @@ def main():
     load_meter = PeakMeter()
     load_meter.start()
     t0 = time.perf_counter()
-    model = FasterQwen3TTS.from_pretrained(args.model, max_seq_len=512)
-    tricks = args.optimize or args.quant != "bf16"
-    if tricks:
-        offload_text_embedding(model)
-        repack_weights(model)
-    n_quant = quantize(model, args.quant) if args.quant != "bf16" else 0
-    if args.decode_context:
-        trim_decode_context(model, args.decode_context)
-    if args.vram_cap:
-        set_vram_cap(args.vram_cap)
+    tricks = args.optimize or args.v1 or args.cpu_load or args.quant != "bf16"
+    if args.cpu_load and args.quant == "bf16":
+        model = lowvram_from_pretrained(
+            args.model,
+            max_seq_len=512,
+            decode_context=args.decode_context or None,
+            vram_cap_gb=args.vram_cap or None,
+        )
+        n_quant = 0
+    else:
+        model = FasterQwen3TTS.from_pretrained(args.model, max_seq_len=512)
+        if args.v1 or (args.quant != "bf16" and not args.optimize):
+            offload_text_embedding(model, include_projection=False)
+            repack_weights(model)
+            n_quant = quantize(model, args.quant) if args.quant != "bf16" else 0
+            if args.decode_context:
+                trim_decode_context(model, args.decode_context)
+            if args.vram_cap:
+                set_vram_cap(args.vram_cap)
+        elif args.optimize:
+            optimize(
+                model,
+                decode_context=args.decode_context or None,
+                vram_cap_gb=None if args.quant != "bf16" else (args.vram_cap or None),
+            )
+            n_quant = quantize(model, args.quant) if args.quant != "bf16" else 0
+            if args.quant != "bf16" and args.vram_cap:
+                set_vram_cap(args.vram_cap)
+        else:
+            n_quant = 0
+            if args.decode_context:
+                trim_decode_context(model, args.decode_context)
+            if args.vram_cap:
+                set_vram_cap(args.vram_cap)
 
     def synth(text):
         torch.manual_seed(args.seed)  # same sampling noise for every configuration

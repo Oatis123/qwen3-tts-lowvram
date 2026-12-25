@@ -52,11 +52,10 @@ import torch
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
-from faster_qwen3_tts import FasterQwen3TTS
 from pydantic import BaseModel
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from qwen3_tts_lowvram import optimize  # noqa: E402
+from qwen3_tts_lowvram import from_pretrained  # noqa: E402
 
 
 class EndpointFilter(logging.Filter):
@@ -188,8 +187,12 @@ def tts_worker():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global model, player
-    model = FasterQwen3TTS.from_pretrained(args.model, max_seq_len=args.max_seq_len)
-    optimize(model, decode_context=args.decode_context or None, vram_cap_gb=args.vram_cap or None)
+    model = from_pretrained(
+        args.model,
+        max_seq_len=args.max_seq_len,
+        decode_context=args.decode_context or None,
+        vram_cap_gb=args.vram_cap or None,
+    )
     player = StreamPlayer()
     for _ in generate("Warming up."):  # caches the voice prompt, captures CUDA graphs
         pass

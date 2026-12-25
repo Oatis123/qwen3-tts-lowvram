@@ -1,10 +1,17 @@
 # qwen3-tts-lowvram
 
-Cut [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) VRAM roughly in half without changing the voice,
-the weights' precision or the output: one call on a loaded
-[faster-qwen3-tts](https://github.com/andimarafioti/faster-qwen3-tts) model.
+Cut [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) VRAM by more than half without changing the
+voice, the weights' precision or the output: one call on a loaded
+[faster-qwen3-tts](https://github.com/andimarafioti/faster-qwen3-tts) model, or load directly
+through `from_pretrained()` so offloaded weights never touch VRAM even at startup.
 
 ```python
+# Option 1: load via CPU first (~1.56 GB idle / ~1.68 GB peak on 0.6B, no load-time VRAM spike)
+from qwen3_tts_lowvram import from_pretrained
+
+model = from_pretrained("Qwen/Qwen3-TTS-12Hz-0.6B-Base", max_seq_len=512, vram_cap_gb=2.2)
+
+# Option 2: drop-in call on an already loaded FasterQwen3TTS (~1.62 GB idle / ~1.73 GB peak)
 from faster_qwen3_tts import FasterQwen3TTS
 from qwen3_tts_lowvram import optimize
 
@@ -24,46 +31,74 @@ Qwen3-TTS-12Hz-0.6B-Base, bf16, voice clone from a 17 s reference, streaming wit
 RTX 4060 8 GB, Windows 11, torch 2.12 + CUDA 13.0. Same seed for every row, so the audio is
 directly comparable.
 
-| config | idle VRAM | peak VRAM | RTF | first chunk |
-|---|---|---|---|---|
-| stock faster-qwen3-tts | 3.16 GB | 3.59 GB | 0.66 | 604 ms |
-| embedding offload + repack | 1.83 GB | 3.25 GB | 0.67 | 627 ms |
-| + decode context 25 | 1.83 GB | 2.01 GB | 0.53 | 425 ms |
-| **`optimize()` (+ 2.5 GB cap)** | **1.84 GB** | **2.02 GB** | **0.52** | **428 ms** |
+| config | idle VRAM | peak VRAM | RTF | first chunk | load + warmup | worst seam |
+|---|---|---|---|---|---|---|
+| stock faster-qwen3-tts | 3.16 GB | 3.59 GB | 0.66 | 604 ms | 23.3 s | 1.19 |
+| v0.1.0 `optimize()` | 1.84 GB | 2.02 GB | 0.52 | 428 ms | 18.6 s | 1.12 |
+| v0.2.0 `optimize()` (in-place) | 1.62 GB | 1.73 GB | 0.46 | 343 ms | 11.7 s | 0.75 |
+| **v0.2.0 `from_pretrained()`** | **1.56 GB** | **1.68 GB** | **0.46** | **347 ms** | **11.0 s** | **0.76** |
 
 VRAM is the whole-GPU `memory.used` delta from before the model loaded, so it includes the CUDA
-context. RTF is generation time divided by audio length (lower is faster). The bf16 rows produce
-identical line lengths, and no row shows clicks at chunk joins. Reproduce with `bench/` (below).
+context. RTF is generation time divided by audio length (lower is faster). Seam > ~3 would mean a
+click at a chunk join. Reproduce with `bench/` (below).
+
+## Changelog
+
+| version | idle VRAM | peak VRAM | RTF | first chunk | load + warmup | changes |
+|---|---|---|---|---|---|---|
+| [v0.2.0](https://github.com/Oatis123/qwen3-tts-lowvram/releases/tag/v0.2.0) | 1.56–1.62 GB | 1.68–1.73 GB | 0.46 | 343–347 ms | 11.0–11.7 s | CPU offload for `text_projection`, `speaker_encoder` and Mimi audio encoder (+32 MiB `_embed` leak fix); `from_pretrained()` CPU-first loader; zero-copy GQA decode (no `repeat_kv`); 1D RoPE tables; in-place `SnakeBeta`/RVQ; direct `StaticCache` prefill; shared CUDA graph pool; fused graph embedding sum + `codec_head`; `seen_mask` instead of `.unique()`; constant-window streaming decode; CPU parity tests |
+| [v0.1.0](https://github.com/Oatis123/qwen3-tts-lowvram/releases/tag/v0.1.0) | 1.84 GB | 2.02 GB | 0.52 | 428 ms | 18.6 s | Initial release: `text_embedding` CPU offload, weight repack, 25-frame decode context trim, 2.5 GB VRAM cap, FastAPI server example, benchmark suite |
 
 ## What it does
 
-1. **Text embedding to CPU (−594 MiB).** The talker's text embedding is a 151936 × 2048 bf16
-   table. It is only used to build the prompt and never runs inside the CUDA-graph decode loop,
-   so rows are looked up in RAM and only the result vectors go to the GPU.
-2. **Repack the weights (−~0.7 GB of reserved memory).** Freeing one tensor leaves a hole inside an
-   allocator segment that other weights still pin, so `torch.cuda.empty_cache()` can't return it.
-   Every GPU weight, including the codec (`speech_tokenizer`, which isn't a registered submodule),
-   is moved to CPU once and re-uploaded into tightly packed segments.
-3. **Trim the codec decode context (−~400 MB peak, ~180 ms faster first chunk).** In voice-clone
-   mode each line starts by running the *whole* reference (~210 frames for 17 s) through the codec
-   decoder. Only the last 25 frames (2 s) are kept as acoustic context now. The talker prompt is
-   still built from the full cached reference, so the voice doesn't change.
-4. **Per-process VRAM cap (2.5 GB).** When the caching allocator would grow past it, it frees cached
-   blocks and retries instead. This stands in for `expandable_segments`, which Windows doesn't have.
+1. **Text embedding + projection to CPU (−606 MiB on 0.6B).** The talker's text embedding
+   (151936 × 2048 bf16 = 593.5 MiB) and `text_projection` (12–16 MiB) only build the prompt once
+   per line and never run inside the CUDA-graph decode loop. Chaining them on CPU avoids a
+   CPU→GPU→CPU hop and halves PCIe transfer width on 0.6B.
+2. **Voice reference encoders to CPU (−156 MiB on 0.6B).** Once a voice prompt is cached,
+   `speech_tokenizer.model.encoder` (107.3 MiB + 32 MiB unregistered `MimiEuclideanCodebook._embed`
+   leak) and `speaker_encoder` (16.9–22.9 MiB) are idle forever. They are moved off GPU and run in
+   FP32 on CPU only on a cache miss (also fixes the encoder computing 32 quantizers when only 16 are
+   kept, and skips the unused encode call in `x_vector_only_mode`).
+3. **Repack the weights / CPU-first load.** Freeing tensors leaves holes inside allocator segments
+   that `torch.cuda.empty_cache()` can't return. `optimize()` re-uploads remaining GPU weights into
+   tightly packed segments; `from_pretrained()` loads via CPU first so offloaded weights never
+   touch VRAM at all.
+4. **Trim the codec decode context + constant-window streaming.** In voice-clone mode, `ref_codes`
+   is trimmed to the last 25 frames (2 s) for codec decoding while the talker prompt still uses the
+   full cached reference. Streaming skips `faster-qwen3-tts`'s Phase-1 buildup (up to 57 frames)
+   by using the exact `decode_upsample_rate` (1920) from chunk 0 onward, and slices only new PCM
+   samples on GPU before copying to host.
+5. **Zero-loss kernel & CUDA-graph patches (`_kernels.py`, `_runtime.py`).**
+   - `lowvram_sdpa`: reshapes single-token GQA queries `[B, H_q, 1, D] -> [B, H_kv, groups, D]` so
+     decode never materializes `repeat_kv` copies (~114 MiB/frame less KV traffic at `max_seq_len=512`).
+   - Precomputed 1D RoPE tables replace 3D MRoPE expansion and 56 `apply_interleaved_rope` calls/frame.
+     Stock `Qwen3TTSRMSNorm` rounding is kept by default for bit-exact parity across all 28 layers.
+   - In-place `SnakeBeta` + `ResidualUnit` and pre-normalized RVQ codebooks cut 24 kHz vocoder temps.
+   - Direct prefill into `TalkerGraph.static_cache` (`output_hidden_states=False`, last-token-only
+     `codec_head`, no leaked `DynamicCache` held across generator yields).
+   - Shared `torch.cuda.graph_pool_handle()` across `PredictorGraph` and `TalkerGraph`, 16-codebook
+     embedding sum fused inside `PredictorGraph`, `codec_head` + mask `index_fill_` fused inside
+     `TalkerGraph`, `O(1)` `seen_mask` instead of syncing `token_history.unique()`, precomputed
+     `suppress_mask`, and compact top-k-first sampling.
+6. **Per-process VRAM cap (2.5 GB default).** When the caching allocator would grow past it, it
+   frees cached blocks and retries instead. This stands in for `expandable_segments`, which Windows
+   doesn't have.
 
-Each step is also available on its own: `offload_text_embedding`, `repack_weights`,
-`trim_decode_context`, `set_vram_cap`. For a long-running server, call `torch.cuda.empty_cache()`
-between lines so idle memory goes back to ~1.8 GB.
+Each step is also available on its own: `offload_text_embedding`, `offload_voice_encoders`,
+`optimize_kernels`, `repack_weights`, `trim_decode_context`, `optimize_runtime`, `set_vram_cap`.
+For a long-running server, call `torch.cuda.empty_cache()` between lines so idle memory stays flat.
 
 ```python
 optimize(model, decode_context=25, vram_cap_gb=2.5)   # defaults
 optimize(model, vram_cap_gb=None)                     # no cap (e.g. the 1.7B model)
+model = from_pretrained("Qwen/Qwen3-TTS-12Hz-0.6B-Base", max_seq_len=512, vram_cap_gb=2.2)
 ```
 
 ## Example server
 
-`examples/server.py` is a FastAPI voice-clone server built around `optimize()`: queued local playback,
-stop with fade-out, WAV and streamed PCM.
+`examples/server.py` is a FastAPI voice-clone server built around `from_pretrained()`: queued local
+playback, stop with fade-out, WAV and streamed PCM.
 
 ```bash
 pip install -e ".[server]"
@@ -97,21 +132,24 @@ Each configuration runs in its own process. You get `bench/results.md` and a lis
 
 | tried | result |
 |---|---|
-| int8 weight-only (torchao) | −0.35 GB more, but slower: RTF 0.79, first chunk 639 ms |
-| int4 weight-only (torchao tinygemm) | 1.23 GB idle and fast, but **breaks end-of-speech detection**: some lines run on to the token limit (22.6 s for a 5 s line), even with the output heads kept in bf16 |
-| speaker/codec encoders to CPU | no gain: the voice prompt is computed once and cached anyway |
+| int8 weight-only (torchao) | −0.35 GB more, but slower: RTF 0.79, first chunk 639 ms (without `torch.compile`, torchao dequantizes INT8→BF16 to VRAM on every linear call: 5 B/param traffic vs 2 B/param in BF16) |
+| int4 weight-only (torchao tinygemm) | 1.23 GB idle and fast, but **breaks end-of-speech detection**: some lines run on to the token limit (22.6 s for a 5 s line) when `talker.codec_head` is quantized along with the talker layers |
+| fused `F.rms_norm` | drifted BF16 outputs across 28 layers (`max_diff = 7.25`) vs T5-style BF16 rounding before weight mul; kept off by default |
 | shorter reference | no gain once the decode context is trimmed |
 | GGUF backend (qwentts.cpp) | no Windows wheels for `qwentts-cpp-python` |
+
+*(v0.1.0 noted no gain from moving speaker/codec encoders to CPU; v0.2.0 fixed the cause — repacking before clearing the unregistered 32 MiB `MimiEuclideanCodebook._embed` caches — reclaiming ~156 MiB.)*
 
 int8 and int4 can be tried with `bench/bench.py --quant`. Neither is part of `optimize()`.
 
 ## Caveats
 
-- **Pinned to faster-qwen3-tts 0.4.0.** `trim_decode_context` wraps a private method
-  (`_prepare_generation`), and `repack_weights` relies on `speech_tokenizer.model`. Re-run the bench
-  before upgrading.
-- **The 2.5 GB cap fits the 0.6B model.** The 1.7B model, longer references or a larger
-  `max_seq_len` need a higher cap or `vram_cap_gb=None`, otherwise you get an OOM.
+- **Pinned to faster-qwen3-tts 0.4.0** (tested with transformers 5.16.0, torch 2.12 + CUDA 13.0).
+  `optimize()` / `from_pretrained()` wrap private internals (`_prepare_generation`, graph capture,
+  `speech_tokenizer.model`). Re-run the bench before upgrading.
+- **The 2.5 GB cap fits the 0.6B model** (v0.2.0 fits comfortably under 2.0 GB). The 1.7B model,
+  longer references or a larger `max_seq_len` need a higher cap or `vram_cap_gb=None`, otherwise
+  you get an OOM.
 - Torch backend only, CUDA only.
 - The memory savings come from how the model is built, so they carry over to other GPUs and OSes.
   Speed and latency numbers will differ. On Linux, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`

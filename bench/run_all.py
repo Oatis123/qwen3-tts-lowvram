@@ -14,9 +14,9 @@ BENCH_DIR = Path(__file__).resolve().parent
 
 CONFIGS = {
     "stock": [],
-    "offload-repack": ["--optimize"],
-    "offload-repack-ctx25": ["--optimize", "--decode-context", "25"],
-    "optimized": ["--optimize", "--decode-context", "25", "--vram-cap", "2.5"],  # = optimize()
+    "v0.1": ["--v1", "--decode-context", "25", "--vram-cap", "2.5"],
+    "optimized": ["--optimize", "--decode-context", "25", "--vram-cap", "2.2"],  # = optimize()
+    "optimized-cpuload": ["--cpu-load", "--decode-context", "25", "--vram-cap", "2.2"],  # = from_pretrained()
 }
 QUANT_CONFIGS = {
     "optimized-int8": ["--optimize", "--decode-context", "25", "--vram-cap", "2.5", "--quant", "int8"],
