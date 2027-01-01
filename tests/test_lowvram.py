@@ -158,12 +158,12 @@ def test_full_model_kernels_and_offloads_on_cpu():
         ref_wav = st_model.decoder(codes).clone()
 
     # Apply our offloads and kernel patches
-    offload_text_embedding(wrapper, include_projection=True)
-    offload_voice_encoders(wrapper)
+    offload_text_embedding(wrapper, include_projection=False)
+    offload_voice_encoders(wrapper, cpu_encode=True)
     optimize_kernels(wrapper)
 
     assert isinstance(inner.talker.model.text_embedding, CpuEmbedding)
-    assert isinstance(inner.talker.text_projection, CpuModule)
+    assert not isinstance(inner.talker.text_projection, CpuModule)
     assert isinstance(inner.speaker_encoder, CpuModule)
     assert isinstance(inner.talker.model.rotary_emb, Precomputed1DRotaryEmbedding)
     assert inner.talker.model.config._attn_implementation == ATTENTION_KEY

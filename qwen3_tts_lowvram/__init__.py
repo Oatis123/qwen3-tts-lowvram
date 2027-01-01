@@ -38,7 +38,7 @@ __all__ = [
     "optimize",
     "from_pretrained",
 ]
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 
 class CpuEmbedding(torch.nn.Module):
@@ -99,11 +99,13 @@ def _clear_mimi_embed_caches(encoder: torch.nn.Module) -> None:
             sub._embed = None
 
 
-def offload_text_embedding(model, *, include_projection: bool = True) -> None:
-    """Move the talker's text embedding (593.5 MiB) and text_projection (12-16 MiB) to CPU.
+def offload_text_embedding(model, *, include_projection: bool = False) -> None:
+    """Move the talker's text embedding (593.5 MiB) — and optionally ``text_projection``
+    (12-16 MiB) — to CPU.
 
-    Both are only used to build the prompt once per utterance; chaining them on CPU avoids
-    an extra CPU->GPU->CPU hop and halves PCIe transfer width on 0.6B (2048 -> 1024)."""
+    ``text_embedding`` is a pure row lookup, so keeping it on CPU is bit-exact.
+    ``include_projection`` defaults to ``False`` because CPU vs GPU BF16 matmul rounding
+    in ``text_projection`` slightly drifts the talker prompt embeddings."""
     talker = _inner(model).talker
     talker_model = talker.model
     emb_target = "cpu" if include_projection else model.device
@@ -117,22 +119,47 @@ def offload_text_embedding(model, *, include_projection: bool = True) -> None:
         talker.text_projection = CpuModule(talker.text_projection, model.device)
 
 
-def offload_voice_encoders(model) -> None:
+def offload_voice_encoders(model, *, cpu_encode: bool = False) -> None:
     """Move reference-only encoders (``speech_tokenizer.model.encoder`` + ``speaker_encoder``) to CPU.
 
     Voice-clone references are encoded once and cached in ``_voice_prompt_cache``. Keeping the
     Mimi audio encoder (107.3 MiB + 32.0 MiB ``_embed`` cache = 139.3 MiB) and ECAPA-TDNN
-    speaker encoder (16.9-22.9 MiB) on CPU permanently saves ~156-162 MiB of VRAM and runs on
-    fast FP32 CPU SIMD only when a new reference voice is first seen."""
+    speaker encoder (16.9-22.9 MiB) on CPU permanently saves ~156-162 MiB of VRAM.
+
+    By default (``cpu_encode=False``), cache misses temporarily bounce the encoder onto GPU in
+    native BF16 so ``ref_codes`` and ``ref_spk_embedding`` stay bit-exact with stock
+    ``faster-qwen3-tts``, then immediately return it to CPU and clear Mimi's ``_embed`` caches.
+    Pass ``cpu_encode=True`` only if encoders must never touch VRAM even on a cache miss."""
     inner = _inner(model)
 
-    if getattr(inner, "speaker_encoder", None) is not None and not isinstance(inner.speaker_encoder, CpuModule):
-        inner.speaker_encoder = CpuModule(
-            inner.speaker_encoder,
-            model.device,
-            compute_dtype=torch.float32,
-            out_dtype=model.dtype,
-        )
+    if getattr(inner, "speaker_encoder", None) is not None and not getattr(inner, "_lowvram_spk_offloaded", False):
+        if cpu_encode:
+            if not isinstance(inner.speaker_encoder, CpuModule):
+                inner.speaker_encoder = CpuModule(
+                    inner.speaker_encoder,
+                    model.device,
+                    compute_dtype=torch.float32,
+                    out_dtype=model.dtype,
+                )
+        else:
+            spk_mod = inner.speaker_encoder
+            spk_mod.to("cpu")
+            inner._cpu_speaker_encoder = spk_mod
+            orig_extract_spk = inner.extract_speaker_embedding
+
+            def extract_spk_exact(self, audio, sr):
+                self.speaker_encoder = self._cpu_speaker_encoder.to(self.device)
+                try:
+                    return orig_extract_spk(audio=audio, sr=sr)
+                finally:
+                    self._cpu_speaker_encoder.to("cpu")
+                    self.speaker_encoder = None
+                    if torch.cuda.is_available() and str(self.device).startswith("cuda"):
+                        torch.cuda.empty_cache()
+
+            inner.speaker_encoder = None
+            inner.extract_speaker_embedding = types.MethodType(extract_spk_exact, inner)
+        inner._lowvram_spk_offloaded = True
 
     st = getattr(inner, "speech_tokenizer", None)
     if st is not None and getattr(st, "model", None) is not None:
@@ -140,17 +167,19 @@ def offload_voice_encoders(model) -> None:
         encoder = getattr(st_model, "encoder", None)
         if encoder is not None and not getattr(st, "_lowvram_encoder_offloaded", False):
             _clear_mimi_embed_caches(encoder)
-            # Run reference encoding in FP32 on CPU (native AVX2/FMA is ~5x faster than CPU BF16
-            # and matches the original FP32 checkpoint precision). Detach from st_model._modules
-            # so st_model.device and st_model.dtype remain anchored to the CUDA BF16 decoder.
-            encoder.to(device="cpu", dtype=torch.float32)
+            # Detach from st_model._modules so st_model.device and st_model.dtype stay anchored
+            # to the CUDA BF16 decoder.
+            if cpu_encode:
+                encoder.to(device="cpu", dtype=torch.float32)
+            else:
+                encoder.to(device="cpu")
             _clear_mimi_embed_caches(encoder)
             st._cpu_encoder = encoder
             st_model.encoder = None
 
             orig_encode = st.encode
 
-            def encode_on_cpu(self, audios, sr: Optional[int] = None, return_dict: bool = True):
+            def encode_offloaded(self, audios, sr: Optional[int] = None, return_dict: bool = True):
                 if self.model.get_model_type() != "qwen3_tts_tokenizer_12hz":
                     return orig_encode(audios, sr=sr, return_dict=return_dict)
 
@@ -160,24 +189,46 @@ def offload_voice_encoders(model) -> None:
                     sampling_rate=int(self.feature_extractor.sampling_rate),
                     return_tensors="pt",
                 )
-                input_values = inputs["input_values"].squeeze(1).to(device="cpu", dtype=torch.float32)
-                padding_mask = inputs["padding_mask"].squeeze(1).to(device="cpu")
                 valid_q = int(self.model.encoder_valid_num_quantizers)
+                down_rate = int(self.model.encode_downsample_rate)
 
-                with torch.inference_mode():
-                    encoded_frames = self._cpu_encoder.encode(
-                        input_values=input_values.unsqueeze(1),
-                        num_quantizers=valid_q,
-                        return_dict=True,
-                    )
-                    raw_codes = encoded_frames.audio_codes[:, :valid_q]
-                    down_rate = int(self.model.encode_downsample_rate)
-                    audio_codes = [
-                        code[..., : -(-int(mask.sum().item()) // down_rate)].transpose(0, 1).to(self.device)
-                        for code, mask in zip(raw_codes, padding_mask)
-                    ]
+                if cpu_encode:
+                    input_values = inputs["input_values"].squeeze(1).to(device="cpu", dtype=torch.float32)
+                    padding_mask = inputs["padding_mask"].squeeze(1).to(device="cpu")
+                    with torch.inference_mode():
+                        encoded_frames = self._cpu_encoder.encode(
+                            input_values=input_values.unsqueeze(1),
+                            num_quantizers=valid_q,
+                            return_dict=True,
+                        )
+                        raw_codes = encoded_frames.audio_codes[:, :valid_q]
+                        audio_codes = [
+                            code[..., : -(-int(mask.sum().item()) // down_rate)].transpose(0, 1).to(self.device)
+                            for code, mask in zip(raw_codes, padding_mask)
+                        ]
+                    _clear_mimi_embed_caches(self._cpu_encoder)
+                else:
+                    input_values = inputs["input_values"].squeeze(1).to(device=self.device, dtype=self.model.dtype)
+                    padding_mask = inputs["padding_mask"].squeeze(1).to(device=self.device)
+                    self._cpu_encoder.to(device=self.device)
+                    try:
+                        with torch.inference_mode():
+                            encoded_frames = self._cpu_encoder.encode(
+                                input_values=input_values.unsqueeze(1),
+                                num_quantizers=valid_q,
+                                return_dict=True,
+                            )
+                            raw_codes = encoded_frames.audio_codes[:, :valid_q]
+                            audio_codes = [
+                                code[..., : -(-int(mask.sum().item()) // down_rate)].transpose(0, 1)
+                                for code, mask in zip(raw_codes, padding_mask)
+                            ]
+                    finally:
+                        _clear_mimi_embed_caches(self._cpu_encoder)
+                        self._cpu_encoder.to(device="cpu")
+                        if torch.cuda.is_available() and str(self.device).startswith("cuda"):
+                            torch.cuda.empty_cache()
 
-                _clear_mimi_embed_caches(self._cpu_encoder)
                 if not return_dict:
                     return (audio_codes,)
                 from qwen_tts.core.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import (
@@ -185,7 +236,7 @@ def offload_voice_encoders(model) -> None:
                 )
                 return Qwen3TTSTokenizerV2EncoderOutput(audio_codes=audio_codes)
 
-            st.encode = types.MethodType(encode_on_cpu, st)
+            st.encode = types.MethodType(encode_offloaded, st)
             st._lowvram_encoder_offloaded = True
 
     # Fix upstream bug where create_voice_clone_prompt runs speech_tokenizer.encode even when x_vector_only_mode=True.
@@ -301,6 +352,8 @@ def optimize(
     decode_context: int | None = 25,
     vram_cap_gb: float | None = 2.5,
     offload_encoders: bool = True,
+    offload_text_projection: bool = False,
+    cpu_encode: bool = False,
     fast_kernels: bool = True,
     fast_runtime: bool = True,
     repack: bool = True,
@@ -309,9 +362,9 @@ def optimize(
 
     Call before the first generation. Pass ``None`` / ``False`` to skip individual stages;
     raise ``vram_cap_gb`` (or set ``None``) for 1.7B models or larger ``max_seq_len``."""
-    offload_text_embedding(model, include_projection=True)
+    offload_text_embedding(model, include_projection=offload_text_projection)
     if offload_encoders:
-        offload_voice_encoders(model)
+        offload_voice_encoders(model, cpu_encode=cpu_encode)
     if fast_kernels:
         optimize_kernels(model)
     if repack:
@@ -333,10 +386,12 @@ def from_pretrained(
     max_seq_len: int = 512,
     decode_context: int | None = 25,
     vram_cap_gb: float | None = 2.5,
+    offload_text_projection: bool = False,
+    cpu_encode: bool = False,
     local_files_only: bool = False,
     **kwargs,
 ):
-    """Load ``FasterQwen3TTS`` via CPU first so ~730 MiB of offloaded weights never touch VRAM.
+    """Load ``FasterQwen3TTS`` via CPU first so ~700+ MiB of offloaded weights never touch VRAM.
 
     Prevents load-time OOM / Windows shared-VRAM spillover when an 8 GB GPU already has
     5-6 GB occupied by games, desktop apps, or other ML models."""
@@ -376,8 +431,8 @@ def from_pretrained(
     shell.dtype = dtype
     shell.max_seq_len = max_seq_len
 
-    offload_text_embedding(shell, include_projection=True)
-    offload_voice_encoders(shell)
+    offload_text_embedding(shell, include_projection=offload_text_projection)
+    offload_voice_encoders(shell, cpu_encode=cpu_encode)
     optimize_kernels(shell)
 
     # 2. Upload only the active decode weights cleanly onto GPU in one contiguous pass (zero holes).
@@ -385,6 +440,8 @@ def from_pretrained(
     inner.talker.model.norm.to(device=device, dtype=dtype)
     inner.talker.model.rotary_emb.to(device=device)
     inner.talker.model.codec_embedding.to(device=device, dtype=dtype)
+    if not offload_text_projection:
+        inner.talker.text_projection.to(device=device, dtype=dtype)
     inner.talker.codec_head.to(device=device, dtype=dtype)
     inner.talker.code_predictor.to(device=device, dtype=dtype)
     st_model.decoder.to(device=device, dtype=dtype)

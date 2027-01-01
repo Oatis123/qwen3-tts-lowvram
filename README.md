@@ -36,7 +36,10 @@ directly comparable.
 | stock faster-qwen3-tts | 3.16 GB | 3.59 GB | 0.66 | 604 ms | 23.3 s | 1.19 |
 | v0.1.0 `optimize()` | 1.84 GB | 2.02 GB | 0.52 | 428 ms | 18.6 s | 1.12 |
 | v0.2.0 `optimize()` (in-place) | 1.62 GB | 1.73 GB | 0.46 | 343 ms | 11.7 s | 0.75 |
-| **v0.2.0 `from_pretrained()`** | **1.56 GB** | **1.68 GB** | **0.46** | **347 ms** | **11.0 s** | **0.76** |
+| v0.2.0 `from_pretrained()` | 1.56 GB | 1.68 GB | 0.46 | 347 ms | 11.0 s | 0.76 |
+| **v0.2.1 `from_pretrained()`** | **1.64 GB** | **1.74 GB** | **0.56*** | **414 ms*** | **10.7 s** | **1.72** |
+
+*\*Measured under ~36% background GPU load (vs ~19% during v0.2.0); `torch_peak_reserved` is 1598 MiB (+8 MiB over v0.2.0 for keeping `text_projection` on GPU).*
 
 VRAM is the whole-GPU `memory.used` delta from before the model loaded, so it includes the CUDA
 context. RTF is generation time divided by audio length (lower is faster). Seam > ~3 would mean a
@@ -46,20 +49,23 @@ click at a chunk join. Reproduce with `bench/` (below).
 
 | version | idle VRAM | peak VRAM | RTF | first chunk | load + warmup | changes |
 |---|---|---|---|---|---|---|
+| [v0.2.1](https://github.com/Oatis123/qwen3-tts-lowvram/releases/tag/v0.2.1) | 1.64 GB | 1.74 GB | 0.56* | 414 ms* | 10.7 s | Fixed voice-rasp/drift regressions from v0.2.0: encode reference voices in native GPU BF16 on cache miss before offloading back to CPU (`cpu_encode=False` default, fixes 46% `ref_codes` drift); accumulate `PredictorGraph` `embed_sum` in FP32; restore `prefill_attn` mask inside `PredictorGraph` (fixes 22/50 SDPA kernel mismatches); keep `text_projection` (12 MiB) on GPU by default (`offload_text_projection=False`) |
 | [v0.2.0](https://github.com/Oatis123/qwen3-tts-lowvram/releases/tag/v0.2.0) | 1.56–1.62 GB | 1.68–1.73 GB | 0.46 | 343–347 ms | 11.0–11.7 s | CPU offload for `text_projection`, `speaker_encoder` and Mimi audio encoder (+32 MiB `_embed` leak fix); `from_pretrained()` CPU-first loader; zero-copy GQA decode (no `repeat_kv`); 1D RoPE tables; in-place `SnakeBeta`/RVQ; direct `StaticCache` prefill; shared CUDA graph pool; fused graph embedding sum + `codec_head`; `seen_mask` instead of `.unique()`; constant-window streaming decode; CPU parity tests |
 | [v0.1.0](https://github.com/Oatis123/qwen3-tts-lowvram/releases/tag/v0.1.0) | 1.84 GB | 2.02 GB | 0.52 | 428 ms | 18.6 s | Initial release: `text_embedding` CPU offload, weight repack, 25-frame decode context trim, 2.5 GB VRAM cap, FastAPI server example, benchmark suite |
 
 ## What it does
 
-1. **Text embedding + projection to CPU (−606 MiB on 0.6B).** The talker's text embedding
-   (151936 × 2048 bf16 = 593.5 MiB) and `text_projection` (12–16 MiB) only build the prompt once
-   per line and never run inside the CUDA-graph decode loop. Chaining them on CPU avoids a
-   CPU→GPU→CPU hop and halves PCIe transfer width on 0.6B.
+1. **Text embedding to CPU (−594 MiB on 0.6B).** The talker's text embedding
+   (151936 × 2048 bf16 = 593.5 MiB) is a pure row lookup used once per line and never runs inside
+   the CUDA-graph decode loop. `text_projection` (12–16 MiB) stays on GPU by default to avoid
+   CPU vs GPU BF16 matmul drift (pass `offload_text_projection=True` to move it too).
 2. **Voice reference encoders to CPU (−156 MiB on 0.6B).** Once a voice prompt is cached,
    `speech_tokenizer.model.encoder` (107.3 MiB + 32 MiB unregistered `MimiEuclideanCodebook._embed`
-   leak) and `speaker_encoder` (16.9–22.9 MiB) are idle forever. They are moved off GPU and run in
-   FP32 on CPU only on a cache miss (also fixes the encoder computing 32 quantizers when only 16 are
-   kept, and skips the unused encode call in `x_vector_only_mode`).
+   leak) and `speaker_encoder` (16.9–22.9 MiB) are idle forever. On a cache miss they temporarily
+   bounce onto GPU in native BF16 so `ref_codes` and `ref_spk_embedding` stay bit-exact with stock,
+   then return to CPU and clear `_embed` (also limits Mimi encoding to 16 valid quantizers and
+   skips the unused encode call in `x_vector_only_mode`; pass `cpu_encode=True` to keep them off
+   GPU even on a cache miss).
 3. **Repack the weights / CPU-first load.** Freeing tensors leaves holes inside allocator segments
    that `torch.cuda.empty_cache()` can't return. `optimize()` re-uploads remaining GPU weights into
    tightly packed segments; `from_pretrained()` loads via CPU first so offloaded weights never

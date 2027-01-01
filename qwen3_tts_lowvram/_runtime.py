@@ -75,19 +75,20 @@ def _patch_predictor_graph(pg, talker_hidden_size: int) -> None:
         return
 
     pg.summed_embed_buf = torch.zeros(1, 1, talker_hidden_size, dtype=pg.dtype, device=pg.device)
-    no_mask_dict = {"full_attention": None, "sliding_attention": None}
 
     def _full_loop_fast(self):
         for layer in self.static_cache.layers:
             layer.cumulative_length.zero_()
 
-        # input_buf[:, 1:2, :] is last_id_hidden (first codebook embedding in talker_hidden_size space)
-        embed_sum = self.input_buf[:, 1:2, :].clone()
+        # Accumulate the 16 codebook embeddings in FP32 to match torch.cat(...).sum(1) rounding;
+        # sequential BF16 add_() drifts by ~0.004 and diverges talker hidden states within 1-2 steps.
+        embed_sum = self.input_buf[:, 1:2, :].float()
         h = self.small_to_mtp(self.input_buf)
 
+        # Keep stock self.prefill_attn (68 bytes) so SDPA selects the exact same kernel & BF16 rounding.
         out = self.pred_model(
             inputs_embeds=h,
-            attention_mask=no_mask_dict,
+            attention_mask=self.prefill_attn,
             past_key_values=self.static_cache,
             cache_position=self.prefill_cache_pos,
             use_cache=True,
@@ -106,7 +107,7 @@ def _patch_predictor_graph(pg, talker_hidden_size: int) -> None:
 
         for cb_idx in range(1, self.num_codebooks):
             raw_emb = self.codec_embeds[cb_idx - 1](tok.unsqueeze(0))
-            embed_sum.add_(raw_emb)
+            embed_sum.add_(raw_emb.float())
             emb = self.small_to_mtp(raw_emb)
 
             out = self.pred_model(
@@ -127,15 +128,14 @@ def _patch_predictor_graph(pg, talker_hidden_size: int) -> None:
             )
             self.output_tokens[cb_idx] = tok[0]
 
-        embed_sum.add_(self.codec_embeds[self.num_codebooks - 1](tok.unsqueeze(0)))
-        self.summed_embed_buf.copy_(embed_sum)
+        embed_sum.add_(self.codec_embeds[self.num_codebooks - 1](tok.unsqueeze(0)).float())
+        self.summed_embed_buf.copy_(embed_sum.to(self.dtype))
         return self.output_tokens
 
     @torch.inference_mode()
     def capture_fast(self, num_warmup: int = 3, pool=None):
         self._init_cache_layers()
         self._build_attention_masks()
-        self.prefill_attn = None  # Step 0 uses no_mask_dict (Flash/GQA causal slice)
 
         for _ in range(num_warmup):
             self._full_loop()
